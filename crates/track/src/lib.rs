@@ -92,6 +92,8 @@ pub struct TrackOptions {
     /// Also estimate each feature's rotation and scale while matching (follows rotating or
     /// zooming features without adapting).
     pub track_shape: bool,
+    /// Fit luminance gain and bias during sub-pixel refinement.
+    pub adjust_luminance: bool,
 }
 
 impl Default for TrackOptions {
@@ -105,6 +107,7 @@ impl Default for TrackOptions {
             threshold: 80.0,
             action: ConfidenceAction::Adapt,
             track_shape: true,
+            adjust_luminance: true,
         }
     }
 }
@@ -553,13 +556,16 @@ impl PointState {
             let mut grad = Grad::around(&crop.levels[0], c0, shape, self.templates[0].r);
             let mut ok = false;
             if opts.track_shape
-                && let Some((cr, ar)) = lk_refine(&crop, &mut grad, &self.templates[0], c0, shape, true)
+                && let Some((cr, ar)) =
+                    lk_refine(&crop, &mut grad, &self.templates[0], c0, shape, true, opts.adjust_luminance)
             {
                 (c, a) = (cr, ar);
                 ok = true;
             }
             if !ok {
-                if let Some((cr, _)) = lk_refine(&crop, &mut grad, &self.templates[0], c0, shape, false) {
+                if let Some((cr, _)) =
+                    lk_refine(&crop, &mut grad, &self.templates[0], c0, shape, false, opts.adjust_luminance)
+                {
                     c = cr;
                 } else {
                     c = parabolic(&crop.levels[0], &self.templates[0], c0, shape);
@@ -667,17 +673,26 @@ impl Grad {
     }
 }
 
-/// Forward-additive Lucas–Kanade (Gauss–Newton) alignment of the level-0 template with gain and
-/// bias: minimise Σ (I(c + A u) − g T(u) − b)² over the centre `c` and, with `shape`, the
-/// similarity `A`. Returns `None` when it diverges.
-fn lk_refine(crop: &Crop, grad: &mut Grad, p: &Patch, c0: [f64; 2], a0: [f64; 2], shape: bool) -> Option<([f64; 2], [f64; 2])> {
+/// Forward-additive Lucas–Kanade (Gauss–Newton) alignment of the level-0 template.
+/// Minimises Σ (I(c + A u) − g T(u) − b)² over the centre `c` and, with `shape`, the
+/// similarity `A`. Gain and bias are fixed at 1 and 0 unless `adjust_luminance` is enabled.
+/// Returns `None` when it diverges.
+fn lk_refine(
+    crop: &Crop,
+    grad: &mut Grad,
+    p: &Patch,
+    c0: [f64; 2],
+    a0: [f64; 2],
+    shape: bool,
+    adjust_luminance: bool,
+) -> Option<([f64; 2], [f64; 2])> {
     let plane = &crop.levels[0];
     let ch = p.ch;
     let (mut c, mut a) = (c0, a0);
     let mut g = 1.0f64;
-    let mut b;
+    let mut b = 0.0;
     // Initial photometric estimate from means/variances.
-    {
+    if adjust_luminance {
         let mut v = [0.0f32; 3];
         let (mut si, mut si2, mut st, mut st2, mut n) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let mut k = 0;
@@ -703,7 +718,8 @@ fn lk_refine(crop: &Crop, grad: &mut Grad, p: &Patch, c0: [f64; 2], a0: [f64; 2]
         }
         b = mi - g * mt;
     }
-    let np = if shape { 6 } else { 4 };
+    let motion_params = if shape { 4 } else { 2 };
+    let np = motion_params + if adjust_luminance { 2 } else { 0 };
     let (mut v, mut vx, mut vy) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
     for _ in 0..30 {
         if !grad.covers(c, a, p.r) {
@@ -725,7 +741,15 @@ fn lk_refine(crop: &Crop, grad: &mut Grad, p: &Patch, c0: [f64; 2], a0: [f64; 2]
                     k += 1;
                     let (ix, iy) = (vx[cc] as f64, vy[cc] as f64);
                     let r = v[cc] as f64 - g * t - b;
-                    let j: [f64; 6] = if shape { [ix, iy, ix * ux + iy * uy, -ix * uy + iy * ux, -t, -1.0] } else { [ix, iy, -t, -1.0, 0.0, 0.0] };
+                    let mut j = [ix, iy, 0.0, 0.0, 0.0, 0.0];
+                    if shape {
+                        j[2] = ix * ux + iy * uy;
+                        j[3] = -ix * uy + iy * ux;
+                    }
+                    if adjust_luminance {
+                        j[motion_params] = -t;
+                        j[motion_params + 1] = -1.0;
+                    }
                     for m in 0..np {
                         rhs[m] -= j[m] * r;
                         for n in m..np {
@@ -742,9 +766,9 @@ fn lk_refine(crop: &Crop, grad: &mut Grad, p: &Patch, c0: [f64; 2], a0: [f64; 2]
             h[m][m] *= 1.0 + 1e-6;
             h[m][m] += 1e-9;
         }
-        let d = if shape {
+        let d = if np == 6 {
             solve::solve_linear(h, rhs)?
-        } else {
+        } else if np == 4 {
             let hh = [
                 [h[0][0], h[0][1], h[0][2], h[0][3]],
                 [h[1][0], h[1][1], h[1][2], h[1][3]],
@@ -752,7 +776,11 @@ fn lk_refine(crop: &Crop, grad: &mut Grad, p: &Patch, c0: [f64; 2], a0: [f64; 2]
                 [h[3][0], h[3][1], h[3][2], h[3][3]],
             ];
             let x = solve::solve_linear(hh, [rhs[0], rhs[1], rhs[2], rhs[3]])?;
-            [x[0], x[1], 0.0, 0.0, x[2], x[3]]
+            [x[0], x[1], x[2], x[3], 0.0, 0.0]
+        } else {
+            let hh = [[h[0][0], h[0][1]], [h[1][0], h[1][1]]];
+            let x = solve::solve_linear(hh, [rhs[0], rhs[1]])?;
+            [x[0], x[1], 0.0, 0.0, 0.0, 0.0]
         };
         // Limit a single step (Gauss-Newton overshoot on poorly textured features).
         let step = (d[0] * d[0] + d[1] * d[1]).sqrt();
@@ -763,8 +791,10 @@ fn lk_refine(crop: &Crop, grad: &mut Grad, p: &Patch, c0: [f64; 2], a0: [f64; 2]
             a[0] += d[2] * k;
             a[1] += d[3] * k;
         }
-        g += d[4] * k;
-        b += d[5] * k;
+        if adjust_luminance {
+            g += d[motion_params] * k;
+            b += d[motion_params + 1] * k;
+        }
         if !(c[0].is_finite() && c[1].is_finite() && a[0].is_finite() && a[1].is_finite()) {
             return None;
         }

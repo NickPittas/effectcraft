@@ -132,12 +132,16 @@ fn lk_refine_with_a_gradient_window_equals_the_full_gradients() {
         let start = if edge { [4.0, 4.0] } else { [mid[0] + d[0], mid[1] + d[1]] };
         for shape in [true, false] {
             let (mut full, mut win) = (Grad::full(plane), Grad::around(plane, start, a0, r));
-            let x = lk_refine(&crop, &mut full, &patch, start, a0, shape);
-            let y = lk_refine(&crop, &mut win, &patch, start, a0, shape);
+            let x = lk_refine(&crop, &mut full, &patch, start, a0, shape, opts.adjust_luminance);
+            let y = lk_refine(&crop, &mut win, &patch, start, a0, shape, opts.adjust_luminance);
             assert_eq!(bits(&x), bits(&y), "{d:?} edge {edge} shape {shape}");
             // A window that misses the taps altogether is replaced by the full gradients.
             let mut off = Grad::around(plane, [start[0] + 15.0, start[1] + 15.0], a0, r);
-            assert_eq!(bits(&x), bits(&lk_refine(&crop, &mut off, &patch, start, a0, shape)), "{d:?} edge {edge} shape {shape}: missed window");
+            assert_eq!(
+                bits(&x),
+                bits(&lk_refine(&crop, &mut off, &patch, start, a0, shape, opts.adjust_luminance)),
+                "{d:?} edge {edge} shape {shape}: missed window"
+            );
         }
     }
 }

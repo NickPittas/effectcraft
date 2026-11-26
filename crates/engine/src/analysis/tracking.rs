@@ -66,6 +66,7 @@ pub fn track_options(o: &TrackerOptions) -> trk::TrackOptions {
             LowConfidence::Adapt => trk::ConfidenceAction::Adapt,
         },
         track_shape: o.track_shape,
+        adjust_luminance: true,
     }
 }
 
