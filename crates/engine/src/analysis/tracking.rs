@@ -67,6 +67,8 @@ pub fn track_options(o: &TrackerOptions) -> trk::TrackOptions {
         },
         track_shape: o.track_shape,
         adjust_luminance: true,
+        predict: true,
+        ..Default::default()
     }
 }
 
@@ -267,7 +269,20 @@ pub(crate) async fn run_work(w: Work, shared: &TrackShared) {
             .points
             .iter()
             .zip(&ref_a)
-            .map(|(p, a)| (p.uid, trk::PointResult { center: p.spec.center, confidence: 100.0, rotation: 0.0, scale: 1.0, status: trk::Status::Tracked }, *a))
+            .map(|(p, a)| {
+                (
+                    p.uid,
+                    trk::PointResult {
+                        center: p.spec.center,
+                        confidence: 100.0,
+                        rotation: 0.0,
+                        scale: 1.0,
+                        status: trk::Status::Tracked,
+                        refinement: trk::Refinement::NotRefined,
+                    },
+                    *a,
+                )
+            })
             .collect(),
     });
     let mut next = if w.times.len() > 1 { frame_at(w.times[1]).await } else { None };

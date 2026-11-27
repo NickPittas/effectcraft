@@ -5,7 +5,7 @@
 //! - the pattern is located by **normalized cross-correlation** (Lewis, "Fast Normalized
 //!   Cross-Correlation", 1995) searched **coarse to fine over an image pyramid**;
 //! - the integer match is refined to **sub-pixel** precision (and, optionally, the feature's
-//!   rotation and scale) by **Lucas–Kanade** Gauss–Newton image alignment (Lucas & Kanade 1981;
+//!   patch warp) by **Lucas–Kanade** Gauss–Newton image alignment (Lucas & Kanade 1981;
 //!   Baker & Matthews, "Lucas-Kanade 20 Years On", 2004) with a gain/bias photometric model;
 //! - **confidence** is the correlation of the template with the matched region, in percent;
 //!   when it drops below a threshold the tracker continues, stops, extrapolates the motion or
@@ -73,6 +73,30 @@ impl ConfidenceAction {
     }
 }
 
+/// Shape freedom in addition to the tracker’s translation of the patch centre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PatchWarp {
+    Translation,
+    Rotation,
+    Scale,
+    Similarity,
+    Affine,
+    Projective,
+}
+
+impl PatchWarp {
+    fn motion_params(self) -> usize {
+        match self {
+            Self::Translation => 2,
+            Self::Rotation | Self::Scale => 3,
+            Self::Similarity => 4,
+            Self::Affine => 6,
+            Self::Projective => 8,
+        }
+    }
+}
+
 /// Motion Tracker Options that affect matching.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -94,6 +118,14 @@ pub struct TrackOptions {
     pub track_shape: bool,
     /// Fit luminance gain and bias during sub-pixel refinement.
     pub adjust_luminance: bool,
+    /// Explicit warp family. An absent value uses the legacy `track_shape` setting.
+    pub warp: Option<PatchWarp>,
+    /// Maximum Lucas–Kanade iterations per pyramid level.
+    pub max_iter: usize,
+    /// Positive convergence tolerance in native pixels.
+    pub epsilon_px: f64,
+    /// Use internal velocity when a caller has supplied no prediction.
+    pub predict: bool,
 }
 
 impl Default for TrackOptions {
@@ -108,7 +140,17 @@ impl Default for TrackOptions {
             action: ConfidenceAction::Adapt,
             track_shape: true,
             adjust_luminance: true,
+            warp: None,
+            max_iter: 100,
+            epsilon_px: 0.01,
+            predict: false,
         }
+    }
+}
+
+impl TrackOptions {
+    fn patch_warp(&self) -> PatchWarp {
+        self.warp.unwrap_or(if self.track_shape { PatchWarp::Similarity } else { PatchWarp::Translation })
     }
 }
 
@@ -151,6 +193,16 @@ pub enum Status {
     Stopped,
 }
 
+/// How the finest-level subpixel refinement ended, independently of measured confidence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Refinement {
+    #[default]
+    NotRefined,
+    Converged,
+    Exhausted,
+}
+
 /// A point's result on one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,11 +211,67 @@ pub struct PointResult {
     pub center: [f64; 2],
     /// Match confidence, 0–100 %.
     pub confidence: f64,
-    /// Feature rotation (degrees) and scale (1 = start) relative to the start frame (when
-    /// `track_shape` is on).
+    /// Rotation (degrees) and length scale of the warped horizontal axis at the patch centre.
     pub rotation: f64,
     pub scale: f64,
     pub status: Status,
+    #[serde(default)]
+    pub refinement: Refinement,
+}
+
+/// Centre-relative homography with the centre displacement kept in the search position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Warp {
+    linear: [[f64; 2]; 2],
+    perspective: [f64; 2],
+}
+
+impl Warp {
+    const IDENTITY: Self = Self::similarity([1.0, 0.0]);
+
+    const fn similarity([a, b]: [f64; 2]) -> Self {
+        Self { linear: [[a, -b], [b, a]], perspective: [0.0; 2] }
+    }
+
+    /// Conjugate by the scale from this grid to a coarser grid.
+    fn at_scale(self, scale: f64) -> Self {
+        Self { perspective: self.perspective.map(|v| v * scale), ..self }
+    }
+
+    fn denominator(self, [x, y]: [f64; 2]) -> f64 {
+        1.0 + self.perspective[0] * x + self.perspective[1] * y
+    }
+
+    fn offset(self, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
+        let w = self.denominator([x, y]);
+        // The centre has w=1. A point across a pole is invalid for this patch.
+        if !w.is_finite() || w <= 1e-12 {
+            return None;
+        }
+        let q = self.linear.map(|[a, b]| (a * x + b * y) / w);
+        q.iter().all(|v| v.is_finite()).then_some(q)
+    }
+
+    fn position(self, c: [f64; 2], u: [f64; 2]) -> Option<[f64; 2]> {
+        let [x, y] = self.offset(u)?;
+        let q = [c[0] + x, c[1] + y];
+        q.iter().all(|v| v.abs() < 1e9).then_some(q)
+    }
+
+    /// A pole cannot cross the rectangle if all four corner denominators are positive.
+    fn footprint(self, c: [f64; 2], r: [i32; 2]) -> Option<[[f64; 2]; 5]> {
+        let [[a, b], [d, e]] = self.linear;
+        let det = a * e - b * d;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return None;
+        }
+        let [x, y] = r.map(f64::from);
+        Some([self.position(c, [-x, -y])?, self.position(c, [x, -y])?, self.position(c, [-x, y])?, self.position(c, [x, y])?, self.position(c, [0.0; 2])?])
+    }
+
+    fn scale(self) -> f64 {
+        self.linear[0][0].hypot(self.linear[1][0])
+    }
 }
 
 /// A template sampled on a unit grid around the feature centre at one pyramid level.
@@ -178,51 +286,98 @@ struct Patch {
 }
 
 impl Patch {
-    fn sample(plane: &Plane, c: [f64; 2], a: [f64; 2], r: [i32; 2]) -> Patch {
+    fn sample(plane: &Plane, c: [f64; 2], a: Warp, r: [i32; 2]) -> Option<Patch> {
+        a.footprint(c, r)?;
         let ch = plane.ch;
         let mut raw = Vec::with_capacity(((2 * r[0] + 1) * (2 * r[1] + 1)) as usize * ch);
         let mut v = [0.0f32; 3];
         for gy in -r[1]..=r[1] {
             for gx in -r[0]..=r[0] {
-                let (ux, uy) = (gx as f64, gy as f64);
-                plane.sample(c[0] + a[0] * ux - a[1] * uy, c[1] + a[1] * ux + a[0] * uy, &mut v);
+                let [x, y] = a.position(c, [gx.into(), gy.into()])?;
+                plane.sample(x, y, &mut v);
                 raw.extend_from_slice(&v[..ch]);
             }
         }
         let mean = raw.iter().map(|x| *x as f64).sum::<f64>() / raw.len().max(1) as f64;
         let zm: Vec<f32> = raw.iter().map(|x| (*x as f64 - mean) as f32).collect();
-        let ss = zm.iter().map(|x| (*x as f64) * (*x as f64)).sum();
-        Patch { r, ch, raw, zm, ss }
+        let ss: f64 = zm.iter().map(|x| (*x as f64) * (*x as f64)).sum();
+        (ss.is_finite()).then_some(Patch { r, ch, raw, zm, ss })
     }
 }
 
-/// Normalized cross-correlation of `patch` with `plane` sampled at `c + A u` (A = similarity
-/// `[[a0, -a1], [a1, a0]]`). Pure translations share one set of bilinear weights.
-fn ncc(plane: &Plane, p: &Patch, c: [f64; 2], a: [f64; 2]) -> f64 {
-    if p.ss <= 1e-12 {
-        return 0.0;
+/// Normalized cross-correlation of the template with the warped image samples.
+fn ncc(plane: &Plane, p: &Patch, c: [f64; 2], a: Warp) -> f64 {
+    if a.footprint(c, p.r).is_none() {
+        return f64::NEG_INFINITY;
+    }
+    if a == Warp::IDENTITY
+        && let Some(score) = IdentityTaps::new(c).ncc(plane, p, 0, 0)
+    {
+        return score;
     }
     let ch = p.ch;
     let (mut s, mut s2, mut st) = (0.0f64, 0.0f64, 0.0f64);
-    let identity = is_identity(a);
-    let fx = c[0] - 0.5;
-    let fy = c[1] - 0.5;
-    let (bx, by) = (fx.floor(), fy.floor());
-    let inside = bx as i64 - p.r[0] as i64 >= 0
-        && by as i64 - p.r[1] as i64 >= 0
-        && (bx as i64 + p.r[0] as i64 + 1) < plane.w as i64
-        && (by as i64 + p.r[1] as i64 + 1) < plane.h as i64;
-    if identity && inside {
-        let (tx, ty) = ((fx - bx) as f32, (fy - by) as f32);
-        let (w00, w10, w01, w11) = ((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
+    let mut v = [0.0f32; 3];
+    let mut k = 0;
+    for gy in -p.r[1]..=p.r[1] {
+        for gx in -p.r[0]..=p.r[0] {
+            let Some([x, y]) = a.position(c, [gx.into(), gy.into()]) else {
+                return f64::NEG_INFINITY;
+            };
+            plane.sample(x, y, &mut v);
+            for cc in 0..ch {
+                let x = v[cc] as f64;
+                s += x;
+                s2 += x * x;
+                st += x * p.zm[k] as f64;
+                k += 1;
+            }
+        }
+    }
+    correlation(p, s, s2, st)
+}
+
+fn correlation(p: &Patch, s: f64, s2: f64, st: f64) -> f64 {
+    let n = p.zm.len() as f64;
+    let var = s2 - s * s / n;
+    if !var.is_finite() || !st.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    if var <= 1e-12 || p.ss <= 1e-12 {
+        return 0.0;
+    }
+    (st / (var * p.ss).sqrt()).clamp(-1.0, 1.0)
+}
+
+/// With the identity warp, every sample shares weights and the support is a rectangle.
+struct IdentityTaps {
+    base: [isize; 2],
+    weights: [f32; 4],
+}
+
+impl IdentityTaps {
+    fn new(c: [f64; 2]) -> Self {
+        let [x, y] = c.map(|v| v - 0.5);
+        let [bx, by] = [x.floor(), y.floor()];
+        let (tx, ty) = ((x - bx) as f32, (y - by) as f32);
+        Self { base: [bx as isize, by as isize], weights: [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty] }
+    }
+
+    fn ncc(&self, plane: &Plane, p: &Patch, i: isize, j: isize) -> Option<f64> {
+        let [rx, ry] = p.r.map(|v| v as isize);
+        let (x, y) = (self.base[0] + i, self.base[1] + j);
+        if x - rx < 0 || y - ry < 0 || x + rx + 1 >= plane.w as isize || y + ry + 1 >= plane.h as isize {
+            return None;
+        }
+        let ch = p.ch;
         let row = plane.w * ch;
+        let [w00, w10, w01, w11] = self.weights;
         let mut k = 0;
-        for gy in -p.r[1]..=p.r[1] {
-            let y = (by as i64 + gy as i64) as usize;
-            let base = y * row;
-            for gx in -p.r[0]..=p.r[0] {
-                let x = (bx as i64 + gx as i64) as usize;
-                let i00 = base + x * ch;
+        let (mut s, mut s2, mut st) = (0.0f64, 0.0f64, 0.0f64);
+        for y in y - ry..=y + ry {
+            let base = y as usize * row;
+            for x in x - rx..=x + rx {
+                let i00 = base + x as usize * ch;
                 for cc in 0..ch {
                     let v =
                         w00 * plane.data[i00 + cc] + w10 * plane.data[i00 + ch + cc] + w01 * plane.data[i00 + row + cc] + w11 * plane.data[i00 + row + ch + cc];
@@ -234,33 +389,8 @@ fn ncc(plane: &Plane, p: &Patch, c: [f64; 2], a: [f64; 2]) -> f64 {
                 }
             }
         }
-    } else {
-        let mut v = [0.0f32; 3];
-        let mut k = 0;
-        for gy in -p.r[1]..=p.r[1] {
-            for gx in -p.r[0]..=p.r[0] {
-                let (ux, uy) = (gx as f64, gy as f64);
-                plane.sample(c[0] + a[0] * ux - a[1] * uy, c[1] + a[1] * ux + a[0] * uy, &mut v);
-                for cc in 0..ch {
-                    let x = v[cc] as f64;
-                    s += x;
-                    s2 += x * x;
-                    st += x * p.zm[k] as f64;
-                    k += 1;
-                }
-            }
-        }
+        Some(correlation(p, s, s2, st))
     }
-    let n = p.zm.len() as f64;
-    let var = s2 - s * s / n;
-    if var <= 1e-12 {
-        return 0.0;
-    }
-    (st / (var * p.ss).sqrt()).clamp(-1.0, 1.0)
-}
-
-fn is_identity(a: [f64; 2]) -> bool {
-    (a[0] - 1.0).abs() < 1e-9 && a[1].abs() < 1e-9
 }
 
 /// The bilinear taps of every template pixel at `c + A u`. Candidates `c + (i, j)` with integer
@@ -276,7 +406,8 @@ struct Taps {
 }
 
 impl Taps {
-    fn new(plane: &Plane, p: &Patch, c: [f64; 2], a: [f64; 2]) -> Option<Taps> {
+    fn new(plane: &Plane, p: &Patch, c: [f64; 2], a: Warp) -> Option<Taps> {
+        a.footprint(c, p.r)?;
         let n = ((2 * p.r[0] + 1) * (2 * p.r[1] + 1)) as usize;
         let (mut off, mut w) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (rx, ry) = ((c[0] - 0.5).floor(), (c[1] - 0.5).floor());
@@ -287,9 +418,7 @@ impl Taps {
         let mut bb = [isize::MAX, isize::MAX, isize::MIN, isize::MIN];
         for gy in -p.r[1]..=p.r[1] {
             for gx in -p.r[0]..=p.r[0] {
-                let (ux, uy) = (gx as f64, gy as f64);
-                let fx = c[0] + a[0] * ux - a[1] * uy - 0.5;
-                let fy = c[1] + a[1] * ux + a[0] * uy - 0.5;
+                let [fx, fy] = a.position(c, [gx.into(), gy.into()])?.map(|v| v - 0.5);
                 let (x0, y0) = (fx.floor(), fy.floor());
                 if !(x0.abs() < 1e9 && y0.abs() < 1e9) {
                     return None;
@@ -328,37 +457,37 @@ impl Taps {
                 k += 1;
             }
         }
-        let n = p.zm.len() as f64;
-        let var = s2 - s * s / n;
-        if var <= 1e-12 {
-            return Some(0.0);
-        }
-        Some((st / (var * p.ss).sqrt()).clamp(-1.0, 1.0))
+        Some(correlation(p, s, s2, st))
     }
 }
 
 /// `ncc` of one template at integer offsets from a reference centre, through a [`Taps`] table
-/// when the shape is not the identity (the identity has its own fast path in `ncc`).
+/// or a shared set of weights for the identity warp.
 struct Scorer<'a> {
     plane: &'a Plane,
     p: &'a Patch,
     c: [f64; 2],
-    a: [f64; 2],
+    a: Warp,
     taps: Option<Taps>,
+    identity: Option<IdentityTaps>,
 }
 
 impl<'a> Scorer<'a> {
-    fn new(plane: &'a Plane, p: &'a Patch, c: [f64; 2], a: [f64; 2]) -> Scorer<'a> {
-        let taps = if is_identity(a) || p.ss <= 1e-12 { None } else { Taps::new(plane, p, c, a) };
-        Scorer { plane, p, c, a, taps }
+    fn new(plane: &'a Plane, p: &'a Patch, c: [f64; 2], a: Warp) -> Scorer<'a> {
+        let is_identity = a == Warp::IDENTITY;
+        let identity = (is_identity && a.footprint(c, p.r).is_some()).then(|| IdentityTaps::new(c));
+        let taps = if is_identity { None } else { Taps::new(plane, p, c, a) };
+        Scorer { plane, p, c, a, taps, identity }
     }
 
     /// The correlation at the reference centre plus `(i, j)` pixels.
     fn at(&self, i: i32, j: i32) -> f64 {
-        self.taps
-            .as_ref()
-            .and_then(|t| t.ncc(self.plane, self.p, i as isize, j as isize))
-            .unwrap_or_else(|| ncc(self.plane, self.p, [self.c[0] + i as f64, self.c[1] + j as f64], self.a))
+        let sample = if let Some(taps) = &self.identity {
+            taps.ncc(self.plane, self.p, i as isize, j as isize)
+        } else {
+            self.taps.as_ref().and_then(|t| t.ncc(self.plane, self.p, i as isize, j as isize))
+        };
+        sample.unwrap_or_else(|| ncc(self.plane, self.p, [self.c[0] + i as f64, self.c[1] + j as f64], self.a))
     }
 }
 
@@ -420,8 +549,9 @@ struct PointState {
     spec: PointSpec,
     /// Current centre in image pixels.
     center: [f64; 2],
-    /// Current similarity `[s cos θ, s sin θ]` relative to the template's frame.
-    shape: [f64; 2],
+    /// Current patch warp in native pixels.
+    shape: Warp,
+    family: PatchWarp,
     velocity: [f64; 2],
     templates: Vec<Patch>,
     levels: usize,
@@ -447,15 +577,23 @@ impl PointState {
         let s = half(self.spec.search_size);
         [(s[0] - f[0]).max(2.0), (s[1] - f[1]).max(2.0)]
     }
-    fn extent(&self) -> f64 {
-        let r = self.feature_r();
-        let s = (self.shape[0] * self.shape[0] + self.shape[1] * self.shape[1]).sqrt().max(1.0);
-        ((r[0] * r[0] + r[1] * r[1]) as f64).sqrt() * s + 2.0
+    fn extent(&self) -> [f64; 2] {
+        let mut ext = [0.0f64; 2];
+        for k in 0..=self.levels {
+            let scale = (1u32 << k) as f64;
+            if let Some(points) = self.shape.at_scale(scale).footprint([0.0; 2], self.level_r(k)) {
+                for [x, y] in points {
+                    ext[0] = ext[0].max(x.abs() * scale);
+                    ext[1] = ext[1].max(y.abs() * scale);
+                }
+            }
+        }
+        ext
     }
 
     fn new(spec: PointSpec, frame: &Frame, opts: &TrackOptions) -> PointState {
         let c = [spec.center[0] + frame.offset[0], spec.center[1] + frame.offset[1]];
-        let mut st = PointState { spec, center: c, shape: [1.0, 0.0], velocity: [0.0; 2], templates: vec![], levels: 0 };
+        let mut st = PointState { spec, center: c, shape: Warp::IDENTITY, family: opts.patch_warp(), velocity: [0.0; 2], templates: vec![], levels: 0 };
         let range = st.range();
         let fr = st.feature_r();
         let mut l = 0;
@@ -463,24 +601,46 @@ impl PointState {
             l += 1;
         }
         st.levels = l;
-        let e = st.extent();
-        let crop = Crop::new(frame, opts, c, [e, e], l);
-        st.resample(&crop);
+        st.resample(frame, opts);
         st
     }
 
-    /// Re-sample the templates from `crop` at the current centre and shape.
-    fn resample(&mut self, crop: &Crop) {
-        self.templates = (0..=self.levels).map(|k| Patch::sample(&crop.levels[k], crop.to_level(self.center, k), self.shape, self.level_r(k))).collect();
+    /// Re-sample every template with the accepted warp. Replace them only as a set.
+    fn resample(&mut self, frame: &Frame, opts: &TrackOptions) -> bool {
+        let crop = Crop::new(frame, opts, self.center, self.extent(), self.levels);
+        let patches: Option<Vec<_>> = (0..=self.levels)
+            .map(|k| {
+                let shape = self.shape.at_scale((1u32 << k) as f64);
+                Patch::sample(&crop.levels[k], crop.to_level(self.center, k), shape, self.level_r(k))
+            })
+            .collect();
+        if let Some(patches) = patches {
+            self.templates = patches;
+            true
+        } else {
+            false
+        }
     }
 
-    fn step(&mut self, frame: &Frame, opts: &TrackOptions) -> PointResult {
+    fn step(&mut self, frame: &Frame, opts: &TrackOptions, prediction: Option<[f64; 2]>) -> PointResult {
         let prev = self.center;
-        let predicted = [prev[0] + self.velocity[0], prev[1] + self.velocity[1]];
+        if self.templates.is_empty() {
+            return self.result(prev, frame, 0.0, Status::Stopped, Refinement::NotRefined);
+        }
+        let family = opts.patch_warp();
+        if self.family != family {
+            self.family = family;
+            self.shape = Warp::IDENTITY;
+        }
+        let predicted = match prediction {
+            Some(p) => [p[0] + frame.offset[0], p[1] + frame.offset[1]],
+            None if opts.predict => [prev[0] + self.velocity[0], prev[1] + self.velocity[1]],
+            None => prev,
+        };
         let sc = [predicted[0] + self.spec.search_offset[0], predicted[1] + self.spec.search_offset[1]];
         let range = self.range();
         let e = self.extent();
-        let crop = Crop::new(frame, opts, sc, [range[0] + e, range[1] + e], self.levels);
+        let crop = Crop::new(frame, opts, sc, [range[0] + e[0], range[1] + e[1]], self.levels);
         let top = self.levels;
         // Coarse: exhaustive correlation over the search range at the top level.
         let s = (1u32 << top) as f64;
@@ -488,8 +648,7 @@ impl PointState {
         let (rx, ry) = ((range[0] / s).ceil() as i32, (range[1] / s).ceil() as i32);
         let plane = &crop.levels[top];
         let tpl = &self.templates[top];
-        let scorer = Scorer::new(plane, tpl, ctop, self.shape);
-        let shape = self.shape;
+        let scorer = Scorer::new(plane, tpl, ctop, self.shape.at_scale(s));
         let mut cands: Vec<(f64, [f64; 2])> = (-ry..=ry)
             .into_par_iter()
             .flat_map_iter(|j| {
@@ -504,11 +663,16 @@ impl PointState {
         // prediction so featureless areas don't drift.
         let cp = crop.to_level(predicted, top);
         let d2 = |c: &[f64; 2]| (c[0] - cp[0]).powi(2) + (c[1] - cp[1]).powi(2);
+        cands.retain(|(score, _)| score.is_finite());
+        if cands.is_empty() {
+            return self.result(prev, frame, 0.0, Status::Stopped, Refinement::NotRefined);
+        }
         cands.sort_by(|a, b| if (a.0 - b.0).abs() < 1e-9 { d2(&a.1).total_cmp(&d2(&b.1)) } else { b.0.total_cmp(&a.0) });
-        let mut seeds: Vec<[f64; 2]> = vec![];
-        for (_, c) in &cands {
-            if seeds.iter().all(|q| (q[0] - c[0]).abs() > 1.5 || (q[1] - c[1]).abs() > 1.5) {
-                seeds.push(*c);
+        let mut seeds: Vec<(f64, [f64; 2])> = Vec::new();
+        for &candidate in &cands {
+            let (_, c) = candidate;
+            if seeds.iter().all(|&(_, q)| (q[0] - c[0]).abs() > 1.5 || (q[1] - c[1]).abs() > 1.5) {
+                seeds.push(candidate);
             }
             if seeds.len() == 3 {
                 break;
@@ -516,113 +680,133 @@ impl PointState {
         }
         // Fine: refine each seed down the pyramid. A good motion prediction plus a reliable coarse
         // match only needs a 3 × 3 neighbourhood per level; otherwise keep 5 × 5.
-        let near = cands[0].0 >= RELIABLE_SCORE && seeds.first().is_some_and(|c| (c[0] - cp[0]).abs() <= SMALL_MOTION && (c[1] - cp[1]).abs() <= SMALL_MOTION);
-        let rr: i32 = if near { 1 } else { 2 };
-        let mut best = (f64::MIN, sc);
-        for seed in seeds {
-            let mut c = seed;
-            let mut score = f64::MIN;
-            for k in (0..top).rev() {
-                c = [c[0] * 2.0, c[1] * 2.0];
-                let (pl, tp) = (&crop.levels[k], &self.templates[k]);
-                // Start from the projected match; neighbours must beat it (no drift on ties).
-                let scorer = Scorer::new(pl, tp, c, shape);
-                let mut lb = (scorer.at(0, 0), c);
-                for j in -rr..=rr {
-                    for i in -rr..=rr {
-                        if i == 0 && j == 0 {
-                            continue;
-                        }
-                        let q = [c[0] + i as f64, c[1] + j as f64];
-                        let v = scorer.at(i, j);
-                        if v > lb.0 + 1e-9 {
-                            lb = (v, q);
+        let near = cands[0].0 >= RELIABLE_SCORE && (seeds[0].1[0] - cp[0]).abs() <= SMALL_MOTION && (seeds[0].1[1] - cp[1]).abs() <= SMALL_MOTION;
+        let rr = if near { 1 } else { 2 };
+        let epsilon = if opts.epsilon_px.is_finite() && opts.epsilon_px > 0.0 { opts.epsilon_px } else { TrackOptions::default().epsilon_px };
+        let mut shape = self.shape;
+        let (mut conf, mut c) = cands[0];
+        let mut refinement = Refinement::NotRefined;
+        for k in (0..=top).rev() {
+            let scale = (1u32 << k) as f64;
+            let (plane, patch) = (&crop.levels[k], &self.templates[k]);
+            let warp = shape.at_scale(scale);
+            if k != top {
+                // Search with the shape fixed, then refine only the strongest measured seed.
+                for (score, center) in &mut seeds {
+                    let seed = center.map(|v| v * 2.0);
+                    let scorer = Scorer::new(plane, patch, seed, warp);
+                    (*score, *center) = (scorer.at(0, 0), seed);
+                    for j in -rr..=rr {
+                        for i in -rr..=rr {
+                            let candidate = scorer.at(i, j);
+                            if candidate > *score + 1e-9 {
+                                (*score, *center) = (candidate, [seed[0] + i as f64, seed[1] + j as f64]);
+                            }
                         }
                     }
                 }
-                (score, c) = lb;
             }
-            if top == 0 {
-                score = ncc(&crop.levels[0], &self.templates[0], c, shape);
+            let mut best = 0;
+            for i in 1..seeds.len() {
+                if seeds[i].0 > seeds[best].0 + 1e-9 {
+                    best = i;
+                }
             }
-            if score > best.0 + 1e-9 {
-                best = (score, crop.level_to_image(c, 0));
+            (conf, c) = seeds[best];
+            if !conf.is_finite() {
+                return self.result(prev, frame, 0.0, Status::Stopped, Refinement::NotRefined);
             }
-        }
-        let c0 = crop.to_level(best.1, 0);
-        // Sub-pixel (and shape) refinement.
-        let (mut c, mut a) = (c0, shape);
-        if opts.subpixel {
-            let mut grad = Grad::around(&crop.levels[0], c0, shape, self.templates[0].r);
-            let mut ok = false;
-            if opts.track_shape
-                && let Some((cr, ar)) =
-                    lk_refine(&crop, &mut grad, &self.templates[0], c0, shape, true, opts.adjust_luminance)
-            {
-                (c, a) = (cr, ar);
-                ok = true;
-            }
-            if !ok {
-                if let Some((cr, _)) =
-                    lk_refine(&crop, &mut grad, &self.templates[0], c0, shape, false, opts.adjust_luminance)
-                {
-                    c = cr;
+            if opts.subpixel && patch.ss >= 1e-6 {
+                let mut grad = Grad::around(plane, c, warp, patch.r);
+                let refined = lk_refine(plane, &mut grad, patch, c, warp, opts, epsilon / scale);
+                let geometry_ok = |&(center, refined_warp, _): &([f64; 2], Warp, Refinement)| {
+                    let native_warp = refined_warp.at_scale(1.0 / scale);
+                    // The rounded template radius at a different level can have wider support.
+                    let valid_at_all_levels = (0..=top).all(|i| native_warp.at_scale((1u32 << i) as f64).footprint([0.0; 2], self.level_r(i)).is_some());
+                    let moved = (center[0] - c[0]).hypot(center[1] - c[1]);
+                    let scale_ok =
+                        !matches!(family, PatchWarp::Scale | PatchWarp::Similarity) || (0.75..=1.33).contains(&(refined_warp.scale() / warp.scale()));
+                    valid_at_all_levels && moved <= 2.5 && scale_ok
+                };
+                let measure = |(center, refined_warp, end)| {
+                    let measured = ncc(plane, patch, center, refined_warp);
+                    (measured.is_finite() && measured + 0.02 >= conf).then_some((measured, center, refined_warp, end))
+                };
+                let mut exhausted = refined.is_some_and(|(_, _, end)| end == Refinement::Exhausted);
+                let selected = if let Some(fit) = refined.filter(geometry_ok) {
+                    measure(fit)
+                } else if k == 0 && opts.warp.is_none() && opts.track_shape {
+                    let translation = TrackOptions { warp: Some(PatchWarp::Translation), ..opts.clone() };
+                    let retry = lk_refine(plane, &mut grad, patch, c, warp, &translation, epsilon);
+                    exhausted |= retry.is_some_and(|(_, _, end)| end == Refinement::Exhausted);
+                    retry.filter(geometry_ok).and_then(measure).or_else(|| measure((parabolic(plane, patch, c, warp), warp, Refinement::NotRefined)))
+                } else if k == 0 && refined.is_none() {
+                    measure((parabolic(plane, patch, c, warp), warp, Refinement::NotRefined))
                 } else {
-                    c = parabolic(&crop.levels[0], &self.templates[0], c0, shape);
+                    None
+                };
+                if k == 0 && exhausted {
+                    refinement = Refinement::Exhausted;
+                }
+                if let Some((measured, center, refined_warp, end)) = selected {
+                    (conf, c, shape) = (measured, center, refined_warp.at_scale(1.0 / scale));
+                    seeds[best] = (conf, c);
+                    if k == 0 && end == Refinement::Converged {
+                        refinement = Refinement::Converged;
+                    }
                 }
             }
         }
-        // A featureless template can't be matched: stay put.
+        // A featureless template can't be matched: stay at the predicted position.
         if self.templates[0].ss < 1e-6 {
-            (c, a) = (crop.to_level(predicted, 0), shape);
+            (c, shape) = (crop.to_level(predicted, 0), self.shape);
+            conf = ncc(&crop.levels[0], &self.templates[0], c, shape);
         }
-        let mut conf = ncc(&crop.levels[0], &self.templates[0], c, a);
-        // Keep the coarse match if refinement made it worse.
-        let coarse = ncc(&crop.levels[0], &self.templates[0], c0, shape);
-        if coarse > conf + 0.02 {
-            (c, a, conf) = (c0, shape, coarse);
+        if !conf.is_finite() {
+            return self.result(prev, frame, 0.0, Status::Stopped, refinement);
         }
         let confidence = (conf.max(0.0) * 100.0).min(100.0);
         let found = crop.level_to_image(c, 0);
         let low = confidence < opts.threshold;
         let mut status = Status::Tracked;
         if low {
+            let rejected_refinement = if refinement == Refinement::Converged { Refinement::NotRefined } else { refinement };
             match opts.action {
                 ConfidenceAction::Stop => {
-                    return self.result(prev, frame, confidence, Status::Stopped);
+                    return self.result(prev, frame, confidence, Status::Stopped, rejected_refinement);
                 }
                 ConfidenceAction::Extrapolate => {
                     self.center = predicted;
-                    return self.result(predicted, frame, confidence, Status::Extrapolated);
+                    return self.result(predicted, frame, confidence, Status::Extrapolated, rejected_refinement);
                 }
                 ConfidenceAction::Continue => {}
-                ConfidenceAction::Adapt => status = Status::Adapted,
+                ConfidenceAction::Adapt => {}
             }
         }
         // Only confident matches predict the next search position.
         self.velocity = if low { [0.0; 2] } else { [found[0] - prev[0], found[1] - prev[1]] };
         self.center = found;
-        self.shape = a;
-        if opts.adapt_every_frame || status == Status::Adapted {
+        self.shape = shape;
+        if (opts.adapt_every_frame || (low && opts.action == ConfidenceAction::Adapt)) && self.resample(frame, opts) {
             status = Status::Adapted;
-            self.resample(&crop);
         }
-        self.result(found, frame, confidence, status)
+        self.result(found, frame, confidence, status, refinement)
     }
 
-    fn result(&self, c: [f64; 2], frame: &Frame, confidence: f64, status: Status) -> PointResult {
+    fn result(&self, c: [f64; 2], frame: &Frame, confidence: f64, status: Status, refinement: Refinement) -> PointResult {
         PointResult {
             center: [c[0] - frame.offset[0], c[1] - frame.offset[1]],
             confidence,
-            rotation: self.shape[1].atan2(self.shape[0]).to_degrees(),
-            scale: (self.shape[0] * self.shape[0] + self.shape[1] * self.shape[1]).sqrt(),
+            rotation: self.shape.linear[1][0].atan2(self.shape.linear[0][0]).to_degrees(),
+            scale: self.shape.scale(),
             status,
+            refinement,
         }
     }
 }
 
 /// Sub-pixel peak from 1-D parabola fits of the correlation around `c`.
-fn parabolic(plane: &Plane, p: &Patch, c: [f64; 2], a: [f64; 2]) -> [f64; 2] {
+fn parabolic(plane: &Plane, p: &Patch, c: [f64; 2], a: Warp) -> [f64; 2] {
     let f = |dx: f64, dy: f64| ncc(plane, p, [c[0] + dx, c[1] + dy], a);
     let m = f(0.0, 0.0);
     let off = |l: f64, r: f64| {
@@ -650,8 +834,10 @@ impl Grad {
         Grad { gx, gy, valid: [isize::MIN, isize::MIN, isize::MAX, isize::MAX] }
     }
 
-    fn around(plane: &Plane, c: [f64; 2], a: [f64; 2], r: [i32; 2]) -> Grad {
-        let [x0, y0, x1, y1] = Grad::taps(c, a, r);
+    fn around(plane: &Plane, c: [f64; 2], a: Warp, r: [i32; 2]) -> Grad {
+        let Some([x0, y0, x1, y1]) = Grad::taps(c, a, r) else {
+            return Self::full(plane);
+        };
         let m = Grad::MARGIN;
         let clip = |v: isize, hi: usize| v.clamp(0, (hi as isize - 1).max(0)) as usize;
         let rect = [clip(x0 - m, plane.w), clip(y0 - m, plane.h), clip(x1 + m, plane.w), clip(y1 + m, plane.h)];
@@ -659,34 +845,27 @@ impl Grad {
         Grad { gx, gy, valid: rect.map(|v| v as isize) }
     }
 
-    /// The pixels read by sampling the template window at `c` with shape `a` (bilinear taps).
-    fn taps(c: [f64; 2], a: [f64; 2], r: [i32; 2]) -> [isize; 4] {
-        let ex = (a[0].abs() * r[0] as f64 + a[1].abs() * r[1] as f64) * (1.0 + 1e-9) + 1e-9;
-        let ey = (a[1].abs() * r[0] as f64 + a[0].abs() * r[1] as f64) * (1.0 + 1e-9) + 1e-9;
-        let px = |v: f64| v.clamp(-1e9, 1e9).floor() as isize;
-        [px(c[0] - ex - 0.5), px(c[1] - ey - 0.5), px(c[0] + ex - 0.5) + 1, px(c[1] + ey - 0.5) + 1]
+    /// Bilinear support bounds of the warped template.
+    fn taps(c: [f64; 2], a: Warp, r: [i32; 2]) -> Option<[isize; 4]> {
+        let mut bb = [isize::MAX, isize::MAX, isize::MIN, isize::MIN];
+        for [x, y] in a.footprint(c, r)? {
+            let (x, y) = ((x - 0.5).floor() as isize, (y - 0.5).floor() as isize);
+            bb = [bb[0].min(x), bb[1].min(y), bb[2].max(x + 1), bb[3].max(y + 1)];
+        }
+        Some(bb)
     }
 
-    fn covers(&self, c: [f64; 2], a: [f64; 2], r: [i32; 2]) -> bool {
-        let t = Grad::taps(c, a, r);
-        t[0] >= self.valid[0] && t[1] >= self.valid[1] && t[2] <= self.valid[2] && t[3] <= self.valid[3]
+    fn covers(&self, c: [f64; 2], a: Warp, r: [i32; 2]) -> bool {
+        Grad::taps(c, a, r).is_some_and(|t| t[0] >= self.valid[0] && t[1] >= self.valid[1] && t[2] <= self.valid[2] && t[3] <= self.valid[3])
     }
 }
 
-/// Forward-additive Lucas–Kanade (Gauss–Newton) alignment of the level-0 template.
-/// Minimises Σ (I(c + A u) − g T(u) − b)² over the centre `c` and, with `shape`, the
-/// similarity `A`. Gain and bias are fixed at 1 and 0 unless `adjust_luminance` is enabled.
-/// Returns `None` when it diverges.
-fn lk_refine(
-    crop: &Crop,
-    grad: &mut Grad,
-    p: &Patch,
-    c0: [f64; 2],
-    a0: [f64; 2],
-    shape: bool,
-    adjust_luminance: bool,
-) -> Option<([f64; 2], [f64; 2])> {
-    let plane = &crop.levels[0];
+/// Forward-additive Lucas–Kanade alignment of one pyramid level. Minimises
+/// Σ (I(c + warp(u)) − g T(u) − b)² with optional photometric gain and bias.
+fn lk_refine(plane: &Plane, grad: &mut Grad, p: &Patch, c0: [f64; 2], a0: Warp, opts: &TrackOptions, epsilon: f64) -> Option<([f64; 2], Warp, Refinement)> {
+    let family = opts.patch_warp();
+    let adjust_luminance = opts.adjust_luminance;
+    let mut footprint = a0.footprint(c0, p.r)?;
     let ch = p.ch;
     let (mut c, mut a) = (c0, a0);
     let mut g = 1.0f64;
@@ -698,8 +877,8 @@ fn lk_refine(
         let mut k = 0;
         for gy in -p.r[1]..=p.r[1] {
             for gx in -p.r[0]..=p.r[0] {
-                let (ux, uy) = (gx as f64, gy as f64);
-                plane.sample(c[0] + a[0] * ux - a[1] * uy, c[1] + a[1] * ux + a[0] * uy, &mut v);
+                let [x, y] = a.position(c, [gx.into(), gy.into()])?;
+                plane.sample(x, y, &mut v);
                 for cc in 0..ch {
                     let (i, t) = (v[cc] as f64, p.raw[k] as f64);
                     si += i;
@@ -718,21 +897,24 @@ fn lk_refine(
         }
         b = mi - g * mt;
     }
-    let motion_params = if shape { 4 } else { 2 };
+    let motion_params = family.motion_params();
     let np = motion_params + if adjust_luminance { 2 } else { 0 };
     let (mut v, mut vx, mut vy) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
-    for _ in 0..30 {
+    let mut end = Refinement::Exhausted;
+    for _ in 0..opts.max_iter {
         if !grad.covers(c, a, p.r) {
             *grad = Grad::full(plane);
         }
         let (gxp, gyp) = (&grad.gx, &grad.gy);
-        let mut h = [[0.0f64; 6]; 6];
-        let mut rhs = [0.0f64; 6];
+        let mut h = [[0.0f64; 10]; 10];
+        let mut rhs = [0.0f64; 10];
         let mut k = 0;
         for gy in -p.r[1]..=p.r[1] {
             for gx in -p.r[0]..=p.r[0] {
-                let (ux, uy) = (gx as f64, gy as f64);
-                let q = [c[0] + a[0] * ux - a[1] * uy, c[1] + a[1] * ux + a[0] * uy];
+                let u = [gx.into(), gy.into()];
+                let [x, y] = a.offset(u)?;
+                let q = [c[0] + x, c[1] + y];
+                let [ux, uy] = u.map(|v| v / a.denominator(u));
                 plane.sample(q[0], q[1], &mut v);
                 gxp.sample(q[0], q[1], &mut vx);
                 gyp.sample(q[0], q[1], &mut vy);
@@ -741,10 +923,21 @@ fn lk_refine(
                     k += 1;
                     let (ix, iy) = (vx[cc] as f64, vy[cc] as f64);
                     let r = v[cc] as f64 - g * t - b;
-                    let mut j = [ix, iy, 0.0, 0.0, 0.0, 0.0];
-                    if shape {
-                        j[2] = ix * ux + iy * uy;
-                        j[3] = -ix * uy + iy * ux;
+                    let mut j = [0.0; 10];
+                    j[..2].copy_from_slice(&[ix, iy]);
+                    let angle = -ix * y + iy * x;
+                    let log_scale = ix * x + iy * y;
+                    match family {
+                        PatchWarp::Translation => {}
+                        PatchWarp::Rotation => j[2] = angle,
+                        PatchWarp::Scale => j[2] = log_scale,
+                        PatchWarp::Similarity => j[2..4].copy_from_slice(&[angle, log_scale]),
+                        PatchWarp::Affine | PatchWarp::Projective => {
+                            j[2..6].copy_from_slice(&[ix * ux, ix * uy, iy * ux, iy * uy]);
+                            if family == PatchWarp::Projective {
+                                j[6..8].copy_from_slice(&[-log_scale * ux, -log_scale * uy]);
+                            }
+                        }
                     }
                     if adjust_luminance {
                         j[motion_params] = -t;
@@ -766,49 +959,55 @@ fn lk_refine(
             h[m][m] *= 1.0 + 1e-6;
             h[m][m] += 1e-9;
         }
-        let d = if np == 6 {
-            solve::solve_linear(h, rhs)?
-        } else if np == 4 {
-            let hh = [
-                [h[0][0], h[0][1], h[0][2], h[0][3]],
-                [h[1][0], h[1][1], h[1][2], h[1][3]],
-                [h[2][0], h[2][1], h[2][2], h[2][3]],
-                [h[3][0], h[3][1], h[3][2], h[3][3]],
-            ];
-            let x = solve::solve_linear(hh, [rhs[0], rhs[1], rhs[2], rhs[3]])?;
-            [x[0], x[1], x[2], x[3], 0.0, 0.0]
-        } else {
-            let hh = [[h[0][0], h[0][1]], [h[1][0], h[1][1]]];
-            let x = solve::solve_linear(hh, [rhs[0], rhs[1]])?;
-            [x[0], x[1], 0.0, 0.0, 0.0, 0.0]
-        };
-        // Limit a single step (Gauss-Newton overshoot on poorly textured features).
-        let step = (d[0] * d[0] + d[1] * d[1]).sqrt();
-        let k = if step > 1.0 { 1.0 / step } else { 1.0 };
-        c[0] += d[0] * k;
-        c[1] += d[1] * k;
-        if shape {
-            a[0] += d[2] * k;
-            a[1] += d[3] * k;
+        // Pad inactive parameters with unit diagonal entries for the shared fixed-size solver.
+        for (i, row) in h.iter_mut().enumerate().skip(np) {
+            row[i] = 1.0;
+        }
+        let d = solve::solve_linear(h, rhs)?;
+        // Limit translation in one iteration to one pixel at this level.
+        let step = d[0].hypot(d[1]).max(1.0);
+        let d = d.map(|v| v / step);
+        c[0] += d[0];
+        c[1] += d[1];
+        match family {
+            PatchWarp::Translation => {}
+            PatchWarp::Rotation | PatchWarp::Scale | PatchWarp::Similarity => {
+                let (angle, log_scale) = match family {
+                    PatchWarp::Rotation => (d[2], 0.0),
+                    PatchWarp::Scale => (0.0, d[2]),
+                    _ => (d[2], d[3]),
+                };
+                let (sin, cos) = angle.sin_cos();
+                let [x, y] = [a.linear[0][0], a.linear[1][0]];
+                let factor = log_scale.exp();
+                a = Warp::similarity([factor * (cos * x - sin * y), factor * (sin * x + cos * y)]);
+            }
+            PatchWarp::Affine | PatchWarp::Projective => {
+                for (coefficient, delta) in a.linear.iter_mut().flatten().zip(&d[2..6]) {
+                    *coefficient += delta;
+                }
+                if family == PatchWarp::Projective {
+                    a.perspective[0] += d[6];
+                    a.perspective[1] += d[7];
+                }
+            }
         }
         if adjust_luminance {
-            g += d[motion_params] * k;
-            b += d[motion_params + 1] * k;
+            g += d[motion_params];
+            b += d[motion_params + 1];
         }
-        if !(c[0].is_finite() && c[1].is_finite() && a[0].is_finite() && a[1].is_finite()) {
-            return None;
-        }
-        if step < 1e-4 && (!shape || (d[2].abs() + d[3].abs()) < 1e-6) {
+        let next = a.footprint(c, p.r)?;
+        let motion = next.iter().zip(footprint).map(|([x, y], [px, py])| (x - px).hypot(y - py)).fold(0.0, f64::max);
+        footprint = next;
+        if motion <= epsilon {
+            end = Refinement::Converged;
             break;
         }
     }
-    let moved = ((c[0] - c0[0]).powi(2) + (c[1] - c0[1]).powi(2)).sqrt();
-    let s0 = (a0[0] * a0[0] + a0[1] * a0[1]).sqrt();
-    let s1 = (a[0] * a[0] + a[1] * a[1]).sqrt();
-    if moved > 2.5 || !(0.75..=1.33).contains(&(s1 / s0.max(1e-9))) || g <= 0.0 {
+    if !g.is_finite() || g <= 0.0 || !b.is_finite() {
         return None;
     }
-    Some((c, a))
+    Some((c, a, end))
 }
 
 /// Tracks a set of points frame by frame (the points of one tracker).
@@ -827,8 +1026,22 @@ impl Tracker {
 
     /// Track every point into the next frame (in either time direction).
     pub fn step(&mut self, frame: &Frame) -> Vec<PointResult> {
+        self.step_with_predictions(frame, &[])
+    }
+
+    /// Track with optional predicted feature centres in layer pixels, in point order.
+    /// A supplied centre replaces the velocity estimate before applying the point's search offset.
+    /// Missing or non-finite entries use the configured internal prediction behavior.
+    pub fn step_with_predictions(&mut self, frame: &Frame, predictions: &[Option<[f64; 2]>]) -> Vec<PointResult> {
         let opts = &self.opts;
-        self.points.par_iter_mut().map(|p| p.step(frame, opts)).collect()
+        self.points
+            .par_iter_mut()
+            .enumerate()
+            .map(|(i, p)| {
+                let prediction = predictions.get(i).copied().flatten().filter(|c| c.iter().all(|v| v.is_finite()));
+                p.step(frame, opts, prediction)
+            })
+            .collect()
     }
 
     pub fn len(&self) -> usize {

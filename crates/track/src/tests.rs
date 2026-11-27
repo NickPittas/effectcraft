@@ -93,19 +93,20 @@ fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
-fn bits(v: &Option<([f64; 2], [f64; 2])>) -> Option<[u64; 4]> {
-    v.map(|(c, a)| [c[0].to_bits(), c[1].to_bits(), a[0].to_bits(), a[1].to_bits()])
+fn bits(v: &Option<([f64; 2], Warp, Refinement)>) -> Option<[u64; 4]> {
+    v.map(|(c, a, _)| [c[0].to_bits(), c[1].to_bits(), a.linear[0][0].to_bits(), a.linear[1][0].to_bits()])
 }
 
 #[test]
-fn scorer_matches_ncc_for_integer_offsets() {
+fn scorer_matches_ncc_for_integer_offsets() -> Result<(), &'static str> {
     let pose = Pose { c: [60.0, 50.0], rot: 0.0, scale: 1.0 };
     let img = frame(120, 100, pose, 20.0, 0.02, 1, None);
     let crop = Crop::new(&Frame::new(&img), &TrackOptions::default(), [60.0, 50.0], [40.0, 30.0], 1);
     for (lvl, c, a) in [(0, [30.3, 25.9], [0.97, 0.21]), (0, [12.0, 9.5], [1.2, -0.3]), (1, [20.4, 14.2], [0.8, 0.0]), (0, [30.3, 25.9], [1.0, 0.0])] {
         let plane = &crop.levels[lvl];
         let r = [7, 5];
-        let patch = Patch::sample(plane, c, a, r);
+        let a = Warp::similarity(a);
+        let patch = Patch::sample(plane, c, a, r).ok_or("invalid reference patch")?;
         let sc = Scorer::new(plane, &patch, [c[0] + 0.3, c[1] - 0.45], a);
         for j in -9..=9 {
             for i in -9..=9 {
@@ -114,36 +115,39 @@ fn scorer_matches_ncc_for_integer_offsets() {
             }
         }
     }
+    Ok(())
 }
 
 #[test]
-fn lk_refine_with_a_gradient_window_equals_the_full_gradients() {
+fn lk_refine_with_a_gradient_window_equals_the_full_gradients() -> Result<(), &'static str> {
     let pose = Pose { c: [100.0, 90.0], rot: 5.0, scale: 1.05 };
     let (img0, img1) = (frame(200, 180, pose, 30.0, 0.02, 1, None), frame(200, 180, Pose { c: [103.2, 88.1], rot: 6.5, scale: 1.08 }, 30.0, 0.02, 2, None));
     let (opts, r) = (TrackOptions::default(), [24, 24]);
-    let (c0, a0) = ([100.0, 90.0], [1.0, 0.0]);
+    let (c0, a0) = ([100.0, 90.0], Warp::IDENTITY);
     let tpl = Crop::new(&Frame::new(&img0), &opts, c0, [60.0, 60.0], 0);
     let crop = Crop::new(&Frame::new(&img1), &opts, c0, [60.0, 60.0], 0);
     let plane = &crop.levels[0];
-    let patch = Patch::sample(&tpl.levels[0], tpl.to_level(c0, 0), a0, r);
+    let patch = Patch::sample(&tpl.levels[0], tpl.to_level(c0, 0), a0, r).ok_or("invalid reference patch")?;
     let mid = crop.to_level(c0, 0);
     // Starts within the window, and far enough off that the iterations leave it (even near the edge).
     for (d, edge) in [([0.0, 0.0], false), ([1.3, -0.8], false), ([4.0, 5.0], false), ([9.0, -9.0], false), ([0.0, 0.0], true)] {
         let start = if edge { [4.0, 4.0] } else { [mid[0] + d[0], mid[1] + d[1]] };
         for shape in [true, false] {
+            let opts = TrackOptions { track_shape: shape, ..opts.clone() };
             let (mut full, mut win) = (Grad::full(plane), Grad::around(plane, start, a0, r));
-            let x = lk_refine(&crop, &mut full, &patch, start, a0, shape, opts.adjust_luminance);
-            let y = lk_refine(&crop, &mut win, &patch, start, a0, shape, opts.adjust_luminance);
+            let x = lk_refine(plane, &mut full, &patch, start, a0, &opts, opts.epsilon_px);
+            let y = lk_refine(plane, &mut win, &patch, start, a0, &opts, opts.epsilon_px);
             assert_eq!(bits(&x), bits(&y), "{d:?} edge {edge} shape {shape}");
             // A window that misses the taps altogether is replaced by the full gradients.
             let mut off = Grad::around(plane, [start[0] + 15.0, start[1] + 15.0], a0, r);
             assert_eq!(
                 bits(&x),
-                bits(&lk_refine(&crop, &mut off, &patch, start, a0, shape, opts.adjust_luminance)),
+                bits(&lk_refine(plane, &mut off, &patch, start, a0, &opts, opts.epsilon_px)),
                 "{d:?} edge {edge} shape {shape}: missed window"
             );
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -153,7 +157,7 @@ fn recovers_translation_path_subpixel() {
         Pose { c: [100.0 + 4.37 * t + 6.0 * (t * 0.3).sin(), 90.0 + 2.71 * t - 3.0 * (t * 0.21).cos()], rot: 0.0, scale: 1.0 }
     };
     let f0 = frame(320, 240, path(0), 40.0, 0.02, 0, None);
-    let mut tr = Tracker::new(TrackOptions::default(), &[spec(path(0).c, 31.0, 71.0)], &Frame::new(&f0));
+    let mut tr = Tracker::new(TrackOptions { predict: true, ..Default::default() }, &[spec(path(0).c, 31.0, 71.0)], &Frame::new(&f0));
     let mut worst: f64 = 0.0;
     for f in 1..24 {
         let img = frame(320, 240, path(f), 40.0, 0.02, f as u32, None);
@@ -178,7 +182,7 @@ fn recovers_after_sudden_jumps_the_prediction_misses() {
         Pose { c: [120.0 + 1.5 * t + j, 100.0 + 1.1 * t - 0.6 * j], rot: 0.0, scale: 1.0 }
     };
     let f0 = frame(360, 260, path(0), 40.0, 0.02, 0, None);
-    let mut tr = Tracker::new(TrackOptions::default(), &[spec(path(0).c, 31.0, 91.0)], &Frame::new(&f0));
+    let mut tr = Tracker::new(TrackOptions { predict: true, ..Default::default() }, &[spec(path(0).c, 31.0, 91.0)], &Frame::new(&f0));
     for f in 1..24 {
         let img = frame(360, 260, path(f), 40.0, 0.02, f as u32, None);
         let r = tr.step(&Frame::new(&img))[0];
@@ -193,7 +197,7 @@ fn layer_offset_and_channels() {
     let pose = |f: usize| Pose { c: [120.0 + 3.3 * f as f64, 100.0 - 1.7 * f as f64], rot: 0.0, scale: 1.0 };
     for channel in Channel::ALL {
         for (blur, enhance) in [(0.0, false), (3.0, false), (0.0, true)] {
-            let opts = TrackOptions { channel, blur, enhance, ..Default::default() };
+            let opts = TrackOptions { channel, blur, enhance, predict: true, ..Default::default() };
             let f0 = frame(240, 200, pose(0), 36.0, 0.01, 0, None);
             // Layer coordinates are image pixels minus the offset.
             let off = [10.0, -5.0];
@@ -215,7 +219,7 @@ fn two_points_recover_rotation_and_scale() {
     let u = [[-26.0, 0.0], [26.0, 0.0]];
     let p0 = pose(0);
     let f0 = frame(320, 240, p0, 52.0, 0.01, 0, None);
-    let mut tr = Tracker::new(TrackOptions::default(), &u.map(|q| spec(p0.map(q), 23.0, 51.0)), &Frame::new(&f0));
+    let mut tr = Tracker::new(TrackOptions { predict: true, ..Default::default() }, &u.map(|q| spec(p0.map(q), 23.0, 51.0)), &Frame::new(&f0));
     let (a0, l0) = angle_and_length(p0.map(u[0]), p0.map(u[1]));
     let mut worst: f64 = 0.0;
     for f in 1..20 {
@@ -242,7 +246,7 @@ fn confidence_drops_on_occlusion_and_actions() {
     let occ = |f: usize| (f == 5).then(|| [pose(f).c[0] - 12.0, pose(f).c[1] - 30.0, 40.0, 60.0]);
     let run = |action: ConfidenceAction| {
         let f0 = frame(240, 200, pose(0), 36.0, 0.01, 0, None);
-        let opts = TrackOptions { action, ..Default::default() };
+        let opts = TrackOptions { action, predict: true, ..Default::default() };
         let mut tr = Tracker::new(opts, &[spec(pose(0).c, 31.0, 61.0)], &Frame::new(&f0));
         (1..9)
             .map(|f| {
@@ -270,7 +274,7 @@ fn backward_and_whole_pixel() {
     let pose = |f: usize| Pose { c: [100.0 + 3.25 * f as f64, 100.0 + 1.5 * f as f64], rot: 0.0, scale: 1.0 };
     let last = 6;
     let fl = frame(240, 200, pose(last), 36.0, 0.0, 0, None);
-    let opts = TrackOptions { subpixel: false, ..Default::default() };
+    let opts = TrackOptions { subpixel: false, predict: true, ..Default::default() };
     let mut tr = Tracker::new(opts, &[spec(pose(last).c, 31.0, 61.0)], &Frame::new(&fl));
     for f in (0..last).rev() {
         let img = frame(240, 200, pose(f), 36.0, 0.0, 0, None);
@@ -303,8 +307,8 @@ fn performance_1080p_single_point() {
     let frames: Vec<Image> = (0..6).map(|f| make(2.3 * f as f64, 1.1 * f as f64)).collect();
     let c0 = [960.0, 540.0];
     let s = PointSpec { center: c0, feature_size: [48.0, 48.0], search_offset: [0.0; 2], search_size: [128.0, 128.0] };
-    let mut tr = Tracker::new(TrackOptions::default(), &[s], &Frame::new(&frames[0]));
-    let mut last = PointResult { center: c0, confidence: 0.0, rotation: 0.0, scale: 1.0, status: Status::Tracked };
+    let mut tr = Tracker::new(TrackOptions { predict: true, ..Default::default() }, &[s], &Frame::new(&frames[0]));
+    let mut last = PointResult { center: c0, confidence: 0.0, rotation: 0.0, scale: 1.0, status: Status::Tracked, refinement: Refinement::NotRefined };
     // The fastest step: a loaded CI machine (the FreeBSD VM runs the whole suite on two cores)
     // stalls individual steps, which the best one doesn't see.
     let mut per = f64::INFINITY;
@@ -323,7 +327,7 @@ fn performance_1080p_single_point() {
 fn featureless_regions_stay_put() {
     let flat = Image::filled(200, 160, [0.3, 0.3, 0.3, 1.0]);
     for action in ConfidenceAction::ALL {
-        let opts = TrackOptions { action, ..Default::default() };
+        let opts = TrackOptions { action, predict: true, ..Default::default() };
         let mut tr = Tracker::new(opts, &[spec([100.0, 80.0], 21.0, 61.0)], &Frame::new(&flat));
         for _ in 0..10 {
             let r = tr.step(&Frame::new(&flat))[0];
